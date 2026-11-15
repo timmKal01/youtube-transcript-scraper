@@ -1,6 +1,6 @@
-# YouTube Transcript & Subtitles Scraper | $0.30 per 1,000
+# YouTube Transcript & Subtitles Scraper | $0.65 per 1,000
 
-Get the transcript of any YouTube video, Short, whole channel, playlist or search, as clean text with timestamps, for **$0.30 per 1,000 transcripts**. Each row also carries the video's title, channel, views, length, keywords and description at no extra cost.
+Get the transcript of any YouTube video, Short, whole channel, playlist or search, as clean text with timestamps, for **$0.65 per 1,000 transcripts**. Each row also carries the video's title, channel, views, length, keywords and description at no extra cost.
 
 Built for feeding transcripts to AI tools (summaries, RAG, chatbots), repurposing videos into posts and articles, research across many videos, and keeping up with channels.
 
@@ -122,11 +122,11 @@ Pay per result, no subscription:
 
 | | Price |
 |---|---|
-| Each transcript returned | **$0.0003** ($0.30 per 1,000) |
+| Each transcript returned | **$0.00065** ($0.65 per 1,000) |
 | Each run start | $0.0001 |
 | Videos without captions, errors, skipped videos | free |
 
-1,000 transcripts in one run cost $0.3001. Apify's free plan includes $5 of usage a month, which covers about 16,000 transcripts. You can also set a maximum cost per run in the run options.
+1,000 transcripts in one run cost $0.6501. Apify's free plan includes $5 of usage a month, which covers about 7,500 transcripts. You can also set a maximum cost per run in the run options.
 
 ## Good to know
 
