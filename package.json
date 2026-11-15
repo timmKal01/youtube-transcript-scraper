@@ -1,0 +1,17 @@
+{
+    "name": "youtube-transcript-scraper",
+    "version": "0.1.0",
+    "type": "module",
+    "description": "YouTube transcripts from videos, Shorts, channels, playlists and searches: clean text, timestamps, any language, video details included.",
+    "engines": {
+        "node": ">=20.0.0"
+    },
+    "dependencies": {
+        "apify": "^3.7.2",
+        "undici": "^6.21.0"
+    },
+    "scripts": {
+        "start": "node src/main.js",
+        "test": "node --test"
+    }
+}

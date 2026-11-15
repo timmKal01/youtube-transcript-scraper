@@ -1,0 +1,12 @@
+{
+    "actorOutputSchemaVersion": 1,
+    "title": "Output schema of YouTube Transcript Scraper",
+    "description": "Transcripts are pushed to the default dataset, one row per video.",
+    "properties": {
+        "results": {
+            "type": "string",
+            "title": "Transcripts",
+            "template": "{{links.apiDefaultDatasetUrl}}/items"
+        }
+    }
+}

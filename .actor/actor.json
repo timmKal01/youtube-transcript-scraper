@@ -1,0 +1,19 @@
+{
+    "actorSpecification": 1,
+    "name": "youtube-transcript-scraper",
+    "title": "YouTube Transcript & Subtitles Scraper | $0.30 per 1,000",
+    "description": "YouTube transcripts for $0.30 per 1,000: videos, Shorts, whole channels, playlists or search results. Clean text plus timestamps or SRT, in any caption language, with title, channel, views and length included free. Schedule it on channels to get only new videos.",
+    "version": "0.1",
+    "meta": {
+        "templateId": "custom-no-proxy"
+    },
+    "input": "./input_schema.json",
+    "output": "./output_schema.json",
+    "dockerfile": "../Dockerfile",
+    "storages": {
+        "dataset": "./dataset_schema.json"
+    },
+    "defaultMemoryMbytes": 256,
+    "minMemoryMbytes": 128,
+    "maxMemoryMbytes": 1024
+}

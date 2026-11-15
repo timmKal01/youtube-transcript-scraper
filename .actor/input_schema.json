@@ -1,0 +1,127 @@
+{
+    "title": "YouTube Transcript Scraper",
+    "description": "Give videos, channels, playlists or search terms (any mix). Each video with captions comes back as one row: the full transcript, timestamps if you want them, and the video's details. Videos without captions get a free row saying why.",
+    "type": "object",
+    "schemaVersion": 1,
+    "properties": {
+        "videos": {
+            "title": "Videos",
+            "type": "array",
+            "description": "YouTube video links or 11-character IDs: watch links, youtu.be, Shorts, live and embed links all work. Leave everything empty to run the example videos.",
+            "editor": "stringList",
+            "prefill": [
+                "https://www.youtube.com/watch?v=UF8uR6Z6KLc",
+                "https://youtu.be/jNQXAC9IVRw"
+            ],
+            "default": [],
+            "sectionCaption": "What to transcribe"
+        },
+        "channels": {
+            "title": "Channels",
+            "type": "array",
+            "description": "Channel links, @handles or channel IDs (UC...). The newest videos of each channel are transcribed, newest first.",
+            "editor": "stringList",
+            "default": []
+        },
+        "channelContent": {
+            "title": "Which uploads of a channel",
+            "type": "string",
+            "description": "Regular videos, Shorts, past live streams, or all of them.",
+            "editor": "select",
+            "enum": ["videos", "shorts", "streams", "all"],
+            "enumTitles": ["Videos", "Shorts", "Live streams", "All uploads"],
+            "default": "videos"
+        },
+        "maxVideosPerChannel": {
+            "title": "Videos per channel",
+            "type": "integer",
+            "description": "How many of each channel's newest uploads to transcribe (1 to 5,000).",
+            "minimum": 1,
+            "maximum": 5000,
+            "default": 10
+        },
+        "playlists": {
+            "title": "Playlists",
+            "type": "array",
+            "description": "Playlist links (with list=...) or playlist IDs.",
+            "editor": "stringList",
+            "default": []
+        },
+        "maxVideosPerPlaylist": {
+            "title": "Videos per playlist",
+            "type": "integer",
+            "description": "How many videos of each playlist to transcribe, in playlist order (1 to 5,000).",
+            "minimum": 1,
+            "maximum": 5000,
+            "default": 100
+        },
+        "searchQueries": {
+            "title": "YouTube searches",
+            "type": "array",
+            "description": "Search terms, as you'd type them on YouTube. The top video results are transcribed.",
+            "editor": "stringList",
+            "default": []
+        },
+        "maxVideosPerSearch": {
+            "title": "Videos per search",
+            "type": "integer",
+            "description": "How many of the top results of each search to transcribe (1 to 500).",
+            "minimum": 1,
+            "maximum": 500,
+            "default": 20
+        },
+        "language": {
+            "title": "Caption language",
+            "type": "string",
+            "description": "Language code(s) to prefer, in order, e.g. \"en\" or \"es, en\". Regional versions match too (\"en\" matches en-US and en-GB).",
+            "editor": "textfield",
+            "default": "en",
+            "sectionCaption": "Transcript options"
+        },
+        "fallbackToAnyLanguage": {
+            "title": "Fall back to the video's own language",
+            "type": "boolean",
+            "description": "When a video has no captions in your language, return the captions it does have (usually its spoken language). Off: such videos get a free row listing the languages available.",
+            "default": true
+        },
+        "preferManualCaptions": {
+            "title": "Prefer captions written by people",
+            "type": "boolean",
+            "description": "When a video has both, use the uploader's own captions over YouTube's automatic ones. Off: use the automatic ones (closer to what was said, word for word).",
+            "default": true
+        },
+        "includeTimestamps": {
+            "title": "Include timestamps",
+            "type": "boolean",
+            "description": "Add a segments list: each caption line with its start time and duration in seconds.",
+            "default": true
+        },
+        "includeSrt": {
+            "title": "Include an SRT subtitle file",
+            "type": "boolean",
+            "description": "Add the captions as SRT text, ready to save as a .srt file.",
+            "default": false
+        },
+        "onlyNew": {
+            "title": "Only new videos (for scheduled runs)",
+            "type": "boolean",
+            "description": "Skip videos that earlier runs with this option already returned. Schedule it on channels to get transcripts of new uploads only. Skipped videos aren't charged.",
+            "default": false,
+            "sectionCaption": "Monitoring and limits"
+        },
+        "seenListName": {
+            "title": "Name of the \"already returned\" list",
+            "type": "string",
+            "description": "Give each monitor its own list (3 to 63 lowercase letters, digits and hyphens), e.g. \"ai-channels\". Empty: one shared list.",
+            "editor": "textfield"
+        },
+        "maxVideos": {
+            "title": "Most videos per run",
+            "type": "integer",
+            "description": "A cap on how many videos one run transcribes (1 to 20,000), so a big channel or playlist can't run longer than you meant.",
+            "minimum": 1,
+            "maximum": 20000,
+            "default": 1000
+        }
+    }
+}
