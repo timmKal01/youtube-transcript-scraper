@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseVideo, parseChannel, parsePlaylist, uploadsPlaylistId } from '../src/ids.js';
-import { parseSrv1, segmentsToText, toSrt, pickTrack, languageList, decodeEntities, describeTracks } from '../src/captions.js';
+import { parseSrv1, segmentsToText, toSrt, pickTrack, languageList, decodeEntities, describeTracks, trimOverlaps, removeSoundTags } from '../src/captions.js';
 import { playlistEntries, continuationToken } from '../src/youtube.js';
 
 test('video links in every common form', () => {
@@ -66,6 +66,30 @@ test('caption file: entities decoded (also double-encoded), tags and blank lines
 test('SRT: numbered cues, end never past the next start', () => {
     const srt = toSrt([{ start: 0.5, duration: 5, text: 'a' }, { start: 3, duration: 0, text: 'b' }, { start: 3661.25, duration: 1.5, text: 'c' }]);
     assert.equal(srt, '1\n00:00:00,500 --> 00:00:03,000\na\n\n2\n00:00:03,000 --> 00:00:05,000\nb\n\n3\n01:01:01,250 --> 01:01:02,750\nc\n');
+});
+
+test('segments: a duration never runs past the next line, and the SRT is unchanged by it', () => {
+    // Shaped like automatic captions: each line overlaps the next.
+    const raw = [{ start: 0.2, duration: 4.5, text: 'a' }, { start: 2.2, duration: 5.5, text: 'b' }, { start: 4.7, duration: 5.3, text: 'c' }, { start: 4.7, duration: 1, text: 'd' }];
+    const trimmed = trimOverlaps(raw);
+    assert.deepEqual(trimmed.map((s) => s.duration), [2, 2.5, 0, 1]);
+    assert.deepEqual(trimmed.map((s) => s.text), ['a', 'b', 'c', 'd']);
+    assert.equal(toSrt(trimmed), toSrt(raw));
+    // A line that already ends in time is left alone.
+    assert.deepEqual(trimOverlaps([{ start: 1, duration: 1, text: 'x' }, { start: 3, duration: 1, text: 'y' }]), [{ start: 1, duration: 1, text: 'x' }, { start: 3, duration: 1, text: 'y' }]);
+});
+
+test('sound and speaker markers: removed from lines, marker-only lines dropped', () => {
+    const segs = removeSoundTags([
+        { start: 0, duration: 2, text: '[music]' },
+        { start: 2, duration: 2, text: '>> Now for probably the worst part' },
+        { start: 4, duration: 2, text: '[clears throat] of the day. [Applause]' },
+        { start: 6, duration: 2, text: '♪ ♪' },
+        { start: 8, duration: 2, text: 'he said >> no, and 3 >> 2 stays' },
+        { start: 10, duration: 2, text: 'see [1] and x>>y' },
+    ]);
+    assert.deepEqual(segs.map((s) => s.text), ['Now for probably the worst part', 'of the day.', 'he said no, and 3 2 stays', 'see and x>>y']);
+    assert.deepEqual(segs.map((s) => s.start), [2, 4, 8, 10]);
 });
 
 const T = (languageCode, auto = false, extra = {}) => ({

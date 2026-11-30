@@ -102,6 +102,12 @@
             "description": "Add the captions as SRT text, ready to save as a .srt file.",
             "default": false
         },
+        "removeSoundTags": {
+            "title": "Remove sound and speaker markers",
+            "type": "boolean",
+            "description": "Take markers like [music], [applause], ♪ and >> (a change of speaker) out of the text, timestamps and SRT. Lines that were only a marker are dropped. Useful before sending transcripts to an AI tool.",
+            "default": false
+        },
         "onlyNew": {
             "title": "Only new videos (for scheduled runs)",
             "type": "boolean",

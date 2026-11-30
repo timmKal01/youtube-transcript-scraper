@@ -47,6 +47,31 @@ export function parseSrv1(xml) {
 
 const round = (n) => Math.round(n * 1000) / 1000;
 
+/**
+ * Automatic captions give most lines a duration that runs into the next line (checked 2026-11-30: 174 of 198 and
+ * 400 of 429 lines in two vlogs), so clips cut from the raw times overlap. Each duration now stops where the next
+ * line starts, the same rule the SRT already used.
+ */
+export function trimOverlaps(segments) {
+    return segments.map((s, i) => {
+        const next = segments[i + 1];
+        if (!next || s.start + s.duration <= next.start) return s;
+        return { ...s, duration: round(Math.max(0, next.start - s.start)) };
+    });
+}
+
+// [music], [Applause], [clears throat]: short bracketed sound notes. ♪ music notes. >> marks a change of speaker.
+const SOUND_TAG = /\[[^\[\]\n]{1,40}\]/g;
+const MUSIC_NOTE = /[♪♫♬]+/g;
+const SPEAKER_MARK = /(^|\s)>>+(?=\s|$)/g;
+
+/** Takes sound and speaker markers out of each line, and drops lines that were only a marker. */
+export function removeSoundTags(segments) {
+    return segments
+        .map((s) => ({ ...s, text: s.text.replace(SOUND_TAG, ' ').replace(MUSIC_NOTE, ' ').replace(SPEAKER_MARK, '$1').replace(/\s+/g, ' ').trim() }))
+        .filter((s) => s.text);
+}
+
 /** All segments as one block of text. */
 export function segmentsToText(segments) {
     return segments.map((s) => s.text).join(' ').replace(/\s+/g, ' ').trim();

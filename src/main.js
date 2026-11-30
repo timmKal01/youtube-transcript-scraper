@@ -1,7 +1,7 @@
 import { Actor, log } from 'apify';
 import { YouTube } from './youtube.js';
 import { parseVideo, parseChannel, parsePlaylist, uploadsPlaylistId, videoUrl, CHANNEL_CONTENT_PREFIX } from './ids.js';
-import { parseSrv1, segmentsToText, toSrt, pickTrack, describeTracks, languageList, isAuto, trackName } from './captions.js';
+import { parseSrv1, segmentsToText, toSrt, pickTrack, describeTracks, languageList, isAuto, trackName, trimOverlaps, removeSoundTags } from './captions.js';
 
 await Actor.init();
 
@@ -74,6 +74,7 @@ function readInput(input) {
         preferManualCaptions: input.preferManualCaptions !== false,
         includeTimestamps: input.includeTimestamps !== false,
         includeSrt: input.includeSrt === true,
+        removeSoundTags: input.removeSoundTags === true,
         onlyNew: input.onlyNew === true,
         seenListName,
     };
@@ -259,6 +260,14 @@ async function transcribe(job, holder) {
         summary.noTranscript++;
         return { ...base, found: false, ...meta, reason: 'YouTube returned an empty caption file for this video.', availableLanguages: languages, ...from };
     }
+    if (opt.removeSoundTags) {
+        segments = removeSoundTags(segments);
+        if (!segments.length) {
+            summary.noTranscript++;
+            return { ...base, found: false, ...meta, reason: 'The captions only had sound markers like [music], no speech, so there is no transcript. Not charged.', availableLanguages: languages, ...from };
+        }
+    }
+    segments = trimOverlaps(segments);
     const text = segmentsToText(segments);
     const wordCount = text.split(/\s+/).filter(Boolean).length;
     return {
