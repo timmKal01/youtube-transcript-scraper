@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseVideo, parseChannel, parsePlaylist, uploadsPlaylistId } from '../src/ids.js';
 import { parseSrv1, segmentsToText, toSrt, pickTrack, languageList, decodeEntities, describeTracks, trimOverlaps, removeSoundTags } from '../src/captions.js';
-import { playlistEntries, continuationToken } from '../src/youtube.js';
+import { playlistEntries, continuationToken, YouTube } from '../src/youtube.js';
 
 test('video links in every common form', () => {
     for (const s of [
@@ -134,4 +134,34 @@ test('playlist answers: old and 2026 layouts, Shorts, nested continuation token'
     assert.equal(continuationToken(json), 'NEXT');
     assert.equal(continuationToken({ x: { continuationItemRenderer: { continuationEndpoint: { continuationCommand: { token: 'OLD' } } } } }), 'OLD');
     assert.equal(continuationToken({}), null);
+});
+
+test('player: a client that fails (bot check, 5xx, timeout) falls back to the next one', async () => {
+    const yt = new YouTube();
+    const asked = [];
+    yt.api = async (endpoint, body, { client }) => {
+        asked.push(client);
+        if (client === 'IOS') throw new Error('YouTube asked this IP to confirm it is not a bot');
+        return {
+            playabilityStatus: { status: 'OK' },
+            videoDetails: { title: 'A video' },
+            captions: { playerCaptionsTracklistRenderer: { captionTracks: [{ baseUrl: 'https://example.test/cap', languageCode: 'en' }] } },
+        };
+    };
+    const result = await yt.player('dQw4w9WgXcQ');
+    assert.deepEqual(asked, ['IOS', 'ANDROID']);
+    assert.equal(result.client, 'ANDROID');
+    assert.equal(result.tracks.length, 1);
+    assert.equal(result.details.title, 'A video');
+});
+
+test('player: when every client fails the error is passed on, not swallowed', async () => {
+    const yt = new YouTube();
+    yt.api = async () => { throw new Error('boom'); };
+    await assert.rejects(() => yt.player('dQw4w9WgXcQ'), /boom/);
+});
+
+test('caption file: an unreadable address is a plain error, not a TypeError', async () => {
+    const yt = new YouTube();
+    await assert.rejects(() => yt.captionFile('not a url'), /could not be read/);
 });

@@ -147,21 +147,31 @@ export class YouTube {
      */
     async player(videoId, holder = {}) {
         let result = null;
+        let lastError = null;
         for (const client of ['IOS', 'ANDROID']) {
-            const json = await this.api('player', { videoId, contentCheckOk: true, racyCheckOk: true }, { client, fields: PLAYER_FIELDS, holder });
+            let json;
+            try {
+                json = await this.api('player', { videoId, contentCheckOk: true, racyCheckOk: true }, { client, fields: PLAYER_FIELDS, holder });
+            } catch (err) {
+                // One client failing (bot check, 5xx, timeout) shouldn't lose the video: try the next one.
+                lastError = err;
+                if (err.permanent) throw err;
+                continue;
+            }
             const ps = json.playabilityStatus ?? {};
             const renderer = json.captions?.playerCaptionsTracklistRenderer ?? {};
             result = {
                 status: ps.status ?? 'UNKNOWN',
                 reason: ps.reason ?? null,
                 details: json.videoDetails ?? null,
-                tracks: renderer.captionTracks ?? [],
-                translationLanguages: renderer.translationLanguages ?? [],
+                tracks: Array.isArray(renderer.captionTracks) ? renderer.captionTracks : [],
+                translationLanguages: Array.isArray(renderer.translationLanguages) ? renderer.translationLanguages : [],
                 client,
             };
             // The second client only helps when the first says the video can't be played or has no captions.
             if (result.status === 'OK' && result.tracks.length) return result;
         }
+        if (!result && lastError) throw lastError;
         return result;
     }
 
@@ -170,16 +180,26 @@ export class YouTube {
      * (YouTube's machine translation, tlang=, answers 429 from every kind of IP since late 2026, so it isn't offered.)
      */
     async captionFile(baseUrl) {
-        const url = new URL(baseUrl);
-        url.searchParams.set('fmt', 'srv1');
         this.stats.captionFiles++;
         let lastError;
+        let url;
+        try {
+            url = new URL(baseUrl);
+        } catch {
+            throw new Error('YouTube gave a caption address that could not be read');
+        }
+        url.searchParams.set('fmt', 'srv1');
         for (const via of ['direct', 'datacenter', 'direct']) {
             let dispatcher;
             if (via === 'datacenter') {
                 if (!this.datacenter) continue;
                 this.stats.captionFallbacks++;
-                this.dcAgent ??= new ProxyAgent(await this.datacenter.newUrl(`cap${randomBytes(4).toString('hex')}`));
+                try {
+                    this.dcAgent ??= new ProxyAgent(await this.datacenter.newUrl(`cap${randomBytes(4).toString('hex')}`));
+                } catch (err) {
+                    lastError = err;
+                    continue;
+                }
                 dispatcher = this.dcAgent;
             }
             try {

@@ -88,6 +88,33 @@ if (opt.error) {
     await Actor.setStatusMessage(`Nothing done or charged: ${opt.error}`, { isStatusMessageTerminal: true });
     await Actor.exit();
 }
+
+/** Dataset writes never end a run: retried once, then slimmed, and a row too big for the dataset loses its bulk. */
+async function pushRow(row, eventName = null) {
+    const write = (data) => (eventName ? Actor.pushData(data, eventName) : Actor.pushData(data));
+    try {
+        return await write(row);
+    } catch (err) {
+        log.warning(`Dataset write failed (${err.message}); retrying once.`);
+        await new Promise((r) => setTimeout(r, 1000));
+        try {
+            return await write(row);
+        } catch (err2) {
+            // A long video's timestamps and SRT can push one row past Apify's dataset item size limit.
+            const slim = [{ ...row, srt: undefined }];
+            if (row.segments) slim.push({ ...row, srt: undefined, segments: undefined });
+            for (const candidate of slim) {
+                try {
+                    log.warning(`Dataset write failed again (${err2.message}); writing the transcript without its ${candidate.segments === undefined ? 'timestamps and ' : ''}SRT.`);
+                    return await write(candidate);
+                } catch { /* try the next smaller shape */ }
+            }
+            log.error(`Could not write a row for ${row.videoId ?? row.title ?? 'the input'}: ${err2.message}`);
+            return null;
+        }
+    }
+}
+
 if (opt.usedExample) log.info(`No videos, channels, playlists or searches given, so this run uses the example videos: ${EXAMPLE_VIDEOS.join(', ')}.`);
 
 /** Residential IPs for YouTube's API; without them (local runs without proxy access) calls go direct. */
@@ -111,7 +138,7 @@ const summary = {
 
 async function pushError(sourceType, entry, message) {
     summary.errors++;
-    await Actor.pushData({ rowType: 'error', title: `${entry}: skipped (not charged)`, source: sourceType, sourceInput: entry, error: message, scrapedAt });
+    await pushRow({ rowType: 'error', title: `${entry}: skipped (not charged)`, source: sourceType, sourceInput: entry, error: message, scrapedAt });
 }
 
 // 1. Collect the videos to transcribe, in the order given, each once.
@@ -177,11 +204,17 @@ let seenStore = null;
 let seen = new Set();
 let todo = jobs;
 if (opt.onlyNew) {
-    seenStore = await Actor.openKeyValueStore(opt.seenListName);
-    seen = new Set((await seenStore.getValue(SEEN_KEY)) ?? []);
-    todo = jobs.filter((j) => !seen.has(j.videoId));
-    summary.skippedAsSeen = jobs.length - todo.length;
-    log.info(`Only new videos: ${seen.size} remembered in "${opt.seenListName}", ${summary.skippedAsSeen} skipped.`);
+    try {
+        seenStore = await Actor.openKeyValueStore(opt.seenListName);
+        seen = new Set((await seenStore.getValue(SEEN_KEY)) ?? []);
+        todo = jobs.filter((j) => !seen.has(j.videoId));
+        summary.skippedAsSeen = jobs.length - todo.length;
+        log.info(`Only new videos: ${seen.size} remembered in "${opt.seenListName}", ${summary.skippedAsSeen} skipped.`);
+    } catch (err) {
+        // Without the list nothing can be skipped, so every video is transcribed and charged as usual.
+        log.warning(`Couldn't read the "already returned" list "${opt.seenListName}": ${err.message}. Transcribing every video this run.`);
+        seenStore = null;
+    }
 }
 if (todo.length > opt.maxVideos) {
     log.info(`${todo.length} videos found; this run transcribes the first ${opt.maxVideos} (maxVideos).`);
@@ -203,7 +236,7 @@ function unavailableReason(status, reason) {
 
 function details(d) {
     if (!d) return {};
-    const thumbs = d.thumbnail?.thumbnails ?? [];
+    const thumbs = Array.isArray(d.thumbnail?.thumbnails) ? d.thumbnail.thumbnails : [];
     return {
         title: d.title ?? null,
         channelName: d.author ?? null,
@@ -234,58 +267,66 @@ async function transcribe(job, holder) {
         summary.errors++;
         return { ...base, found: false, reason: `Couldn't read this video from YouTube: ${err.message}. Not charged; try it again later.`, ...from };
     }
-    const meta = details(info.details);
-    const languages = describeTracks(info.tracks);
-    if (info.status !== 'OK') {
-        summary.noTranscript++;
-        return { ...base, found: false, ...meta, reason: unavailableReason(info.status, info.reason), availableLanguages: languages, ...from };
-    }
-    if (!info.tracks.length) {
-        summary.noTranscript++;
-        return { ...base, found: false, ...meta, reason: 'This video has no captions on YouTube (none written and none generated), so there is no transcript.', availableLanguages: [], ...from };
-    }
-    const pick = pickTrack(info.tracks, { languages: opt.languages, preferManual: opt.preferManualCaptions, fallbackToAny: opt.fallbackToAnyLanguage });
-    if (!pick) {
-        summary.noTranscript++;
-        return { ...base, found: false, ...meta, reason: `No captions in ${opt.languages.join(', ')}. Turn on fallbackToAnyLanguage or pick one of availableLanguages.`, availableLanguages: languages, ...from };
-    }
-    let segments;
+    let meta = {};
     try {
-        segments = parseSrv1(await yt.captionFile(pick.track.baseUrl));
-    } catch (err) {
-        summary.errors++;
-        return { ...base, found: false, ...meta, reason: `The caption file couldn't be downloaded: ${err.message}. Not charged; try again later.`, availableLanguages: languages, ...from };
-    }
-    if (!segments.length) {
-        summary.noTranscript++;
-        return { ...base, found: false, ...meta, reason: 'YouTube returned an empty caption file for this video.', availableLanguages: languages, ...from };
-    }
-    if (opt.removeSoundTags) {
-        segments = removeSoundTags(segments);
+        meta = details(info.details);
+        const languages = describeTracks(info.tracks);
+        if (info.status !== 'OK') {
+            summary.noTranscript++;
+            return { ...base, found: false, ...meta, reason: unavailableReason(info.status, info.reason), availableLanguages: languages, ...from };
+        }
+        if (!info.tracks.length) {
+            summary.noTranscript++;
+            return { ...base, found: false, ...meta, reason: 'This video has no captions on YouTube (none written and none generated), so there is no transcript.', availableLanguages: [], ...from };
+        }
+        const pick = pickTrack(info.tracks, { languages: opt.languages, preferManual: opt.preferManualCaptions, fallbackToAny: opt.fallbackToAnyLanguage });
+        if (!pick) {
+            summary.noTranscript++;
+            return { ...base, found: false, ...meta, reason: `No captions in ${opt.languages.join(', ')}. Turn on fallbackToAnyLanguage or pick one of availableLanguages.`, availableLanguages: languages, ...from };
+        }
+        let segments;
+        try {
+            segments = parseSrv1(await yt.captionFile(pick.track.baseUrl));
+        } catch (err) {
+            summary.errors++;
+            return { ...base, found: false, ...meta, reason: `The caption file couldn't be downloaded: ${err.message}. Not charged; try again later.`, availableLanguages: languages, ...from };
+        }
         if (!segments.length) {
             summary.noTranscript++;
-            return { ...base, found: false, ...meta, reason: 'The captions only had sound markers like [music], no speech, so there is no transcript. Not charged.', availableLanguages: languages, ...from };
+            return { ...base, found: false, ...meta, reason: 'YouTube returned an empty caption file for this video.', availableLanguages: languages, ...from };
         }
+        if (opt.removeSoundTags) {
+            segments = removeSoundTags(segments);
+            if (!segments.length) {
+                summary.noTranscript++;
+                return { ...base, found: false, ...meta, reason: 'The captions only had sound markers like [music], no speech, so there is no transcript. Not charged.', availableLanguages: languages, ...from };
+            }
+        }
+        segments = trimOverlaps(segments);
+        const text = segmentsToText(segments);
+        const wordCount = text.split(/\s+/).filter(Boolean).length;
+        return {
+            ...base,
+            found: true,
+            ...meta,
+            language: pick.track.languageCode,
+            languageName: trackName(pick.track),
+            isAutoGenerated: isAuto(pick.track),
+            languageMatched: pick.matched,
+            availableLanguages: languages,
+            wordCount,
+            text,
+            ...(opt.includeTimestamps ? { segments } : {}),
+            ...(opt.includeSrt ? { srt: toSrt(segments) } : {}),
+            ...(opt.usedExample ? { exampleInput: true } : {}),
+            ...from,
+        };
+    } catch (err) {
+        // Whatever YouTube sent, one video can't end the run: it gets a free row saying what happened.
+        summary.errors++;
+        log.warning(`Unexpected error on ${job.videoId}: ${err.message}`);
+        return { ...base, found: false, ...meta, reason: `This video couldn't be processed (${err.message}). Not charged; try it again later.`, ...from };
     }
-    segments = trimOverlaps(segments);
-    const text = segmentsToText(segments);
-    const wordCount = text.split(/\s+/).filter(Boolean).length;
-    return {
-        ...base,
-        found: true,
-        ...meta,
-        language: pick.track.languageCode,
-        languageName: trackName(pick.track),
-        isAutoGenerated: isAuto(pick.track),
-        languageMatched: pick.matched,
-        availableLanguages: languages,
-        wordCount,
-        text,
-        ...(opt.includeTimestamps ? { segments } : {}),
-        ...(opt.includeSrt ? { srt: toSrt(segments) } : {}),
-        ...(opt.usedExample ? { exampleInput: true } : {}),
-        ...from,
-    };
 }
 
 async function worker() {
@@ -297,10 +338,18 @@ async function worker() {
             break;
         }
         const job = todo[next++];
-        const row = await transcribe(job, holder);
+        let row;
+        try {
+            row = await transcribe(job, holder);
+        } catch (err) {
+            // Last line of defence: a video that throws still becomes a free row, never a failed run.
+            summary.errors++;
+            log.warning(`Unexpected error on ${job.videoId}: ${err.message}`);
+            row = { rowType: 'transcript', videoId: job.videoId, url: videoUrl(job.videoId), found: false, reason: `This video couldn't be processed (${err.message}). Not charged; try it again later.`, source: job.source, sourceInput: job.sourceInput, scrapedAt };
+        }
         summary.processed++;
         if (row.found) {
-            const result = await Actor.pushData(row, EVENT_TRANSCRIPT);
+            const result = await pushRow(row, EVENT_TRANSCRIPT);
             summary.transcripts++;
             summary.words += row.wordCount;
             delivered.push(job.videoId);
@@ -309,7 +358,7 @@ async function worker() {
                 stop = true;
             }
         } else {
-            await Actor.pushData(row);
+            await pushRow(row);
         }
         if (summary.processed % 50 === 0) log.info(`Progress: ${summary.processed}/${todo.length} videos, ${summary.transcripts} transcripts`);
     }
@@ -321,9 +370,14 @@ await Promise.all(Array.from({ length: Math.min(CONCURRENCY, todo.length) }, wor
 summary.notStarted += todo.length - summary.processed;
 if (summary.stoppedBecause) log.warning(`Stopped early (${summary.stoppedBecause}); ${summary.notStarted} video(s) not started.`);
 
-if (opt.onlyNew && delivered.length) {
+if (opt.onlyNew && seenStore && delivered.length) {
     // Newest last, so the oldest IDs drop off first once the list is full.
-    await seenStore.setValue(SEEN_KEY, [...seen, ...delivered].slice(-SEEN_LIMIT));
+    try {
+        await seenStore.setValue(SEEN_KEY, [...seen, ...delivered].slice(-SEEN_LIMIT));
+    } catch (err) {
+        // The transcripts are already delivered; a store write that fails must not fail the run.
+        log.warning(`Couldn't save the "already returned" list "${opt.seenListName}": ${err.message}. The next run will return these videos again.`);
+    }
 }
 
 if (summary.transcripts === 0) {
@@ -334,10 +388,14 @@ if (summary.transcripts === 0) {
         : !todo.length
             ? `Nothing new:${skipped}`
             : `None of the ${summary.processed} video(s) checked had a transcript that could be returned; each has a row saying why.${skipped}`;
-    await Actor.pushData({ rowType: 'note', title: 'No transcripts in this run (not charged)', note: reason, scrapedAt });
+    await pushRow({ rowType: 'note', title: 'No transcripts in this run (not charged)', note: reason, scrapedAt });
 }
 
-await Actor.setValue('SUMMARY', { ...summary, languages: opt.languages, onlyNew: opt.onlyNew, youtube: yt.stats, scrapedAt });
+try {
+    await Actor.setValue('SUMMARY', { ...summary, languages: opt.languages, onlyNew: opt.onlyNew, youtube: yt.stats, scrapedAt });
+} catch (err) {
+    log.warning(`Couldn't save the run summary: ${err.message}`);
+}
 await Actor.setStatusMessage(
     `${summary.transcripts} transcript(s) from ${summary.processed} video(s)`
     + `${summary.noTranscript ? `; ${summary.noTranscript} without captions` : ''}`
