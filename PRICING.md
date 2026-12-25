@@ -17,6 +17,12 @@ Do not add Apify's synthetic `apify-default-dataset-item` event: it would charge
 - Price set by the user on 2026-11-15 ($0.65 per 1,000; I had proposed $0.30): "we don't have to go that lower and we still need to be profitable".
 - Plan cap: 10 GB of residential traffic a month, about 1 million transcripts at the measured rate.
 
+## Memory (measured 2026-12-25)
+
+- Default memory is 256 MB for up to 20 videos and 512 MB for channels, playlists, searches or longer lists. The buyer's start fee is the same (one per GB), and bulk runs are CPU-bound, so twice the memory costs us about the same per transcript.
+- Peak memory of the Node process with 8 videos at once, before and after the size gate and heap cap: 5,000-line podcasts 148 to 132 MB (non-Latin text 185 to 129), 10-hour videos 237 to 126 MB, 10-hour non-Latin videos with SRT 380 to 189 MB. npm, which used to run next to it, is gone.
+- `src/sizeGate.js` lets 12,000 caption characters per MB of run memory be in work at once. Raise it only after measuring again.
+
 ## Market at launch (Store, 2026-11-15)
 
 johnvc/YoutubeTranscripts 6,862 users a month at $0.00275 a video plus $0.003 for metadata; codepoetry $0.001; dami_studio $0.0004. supreme_coder ("$0.7 per 1k") 1,695 users. At $0.65 per 1,000 this is about a quarter of the leader's price, with video details included.

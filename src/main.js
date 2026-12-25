@@ -2,6 +2,7 @@ import { Actor, log } from 'apify';
 import { YouTube } from './youtube.js';
 import { parseVideo, parseChannel, parsePlaylist, uploadsPlaylistId, videoUrl, CHANNEL_CONTENT_PREFIX } from './ids.js';
 import { parseSrv1, segmentsToText, toSrt, pickTrack, describeTracks, languageList, isAuto, trackName, trimOverlaps, removeSoundTags } from './captions.js';
+import { SizeGate, captionUnits, capacityFor } from './sizeGate.js';
 
 await Actor.init();
 
@@ -17,6 +18,8 @@ const LIMITS = {
 };
 const CONCURRENCY = 8;
 const DEADLINE_MARGIN_MS = 30_000;
+/** Rows in a row that couldn't be saved before the run stops: past that, Apify isn't taking results. */
+const MAX_SAVE_FAILURES = 5;
 const DEFAULT_SEEN_LIST = 'youtube-transcript-scraper-seen';
 const SEEN_KEY = 'video-ids';
 const SEEN_LIMIT = 200_000;
@@ -89,9 +92,27 @@ if (opt.error) {
     await Actor.exit();
 }
 
-/** Dataset writes never end a run: retried once, then slimmed, and a row too big for the dataset loses its bulk. */
+/** The row is saved but its charge failed: saving it again would only make a duplicate. */
+const isChargeError = (err) => /charge/i.test(`${err?.clientMethod ?? ''} ${err?.path ?? ''}`);
+
+/**
+ * Dataset writes never end a run: retried once, then slimmed, and a row too big for the dataset loses its bulk.
+ * Returns { saved, eventChargeLimitReached, overBudget }; overBudget: not saved because the buyer's limit is used up.
+ */
 async function pushRow(row, eventName = null) {
-    const write = (data) => (eventName ? Actor.pushData(data, eventName) : Actor.pushData(data));
+    const write = async (data) => {
+        try {
+            const result = await (eventName ? Actor.pushData(data, eventName) : Actor.pushData(data));
+            const limitReached = result?.eventChargeLimitReached ?? false;
+            // The library drops a row that no longer fits the buyer's limit, and then reports nothing as chargeable.
+            const overBudget = limitReached && !result.chargedCount && !Object.keys(result.chargeableWithinLimit ?? {}).length;
+            return { saved: !overBudget, overBudget, eventChargeLimitReached: limitReached };
+        } catch (err) {
+            if (!isChargeError(err)) throw err;
+            log.warning(`A row was saved but couldn't be charged: ${err.message}`);
+            return { saved: true, eventChargeLimitReached: false };
+        }
+    };
     try {
         return await write(row);
     } catch (err) {
@@ -110,7 +131,7 @@ async function pushRow(row, eventName = null) {
                 } catch { /* try the next smaller shape */ }
             }
             log.error(`Could not write a row for ${row.videoId ?? row.title ?? 'the input'}: ${err2.message}`);
-            return null;
+            return { saved: false, eventChargeLimitReached: false };
         }
     }
 }
@@ -132,7 +153,7 @@ const yt = new YouTube({
 });
 
 const summary = {
-    requested: 0, processed: 0, transcripts: 0, noTranscript: 0, errors: 0, skippedAsSeen: 0, notStarted: 0,
+    requested: 0, processed: 0, transcripts: 0, noTranscript: 0, errors: 0, skippedAsSeen: 0, notStarted: 0, notSaved: 0,
     words: 0, stoppedBecause: null,
 };
 
@@ -254,10 +275,23 @@ function details(d) {
 // 3. Transcribe, CONCURRENCY at a time, each worker on its own residential IP.
 const timeoutAt = Actor.getEnv().timeoutAt;
 const delivered = [];
+const gate = new SizeGate(capacityFor(process.env.ACTOR_MEMORY_MBYTES));
 let next = 0;
 let stop = false;
+let saveFailures = 0;
+let inFlight = 0;
 
-async function transcribe(job, holder) {
+/** Transcripts the buyer's maximum cost per run still pays for. */
+function budgetLeft() {
+    try {
+        return Actor.getChargingManager().calculateMaxEventChargeCountWithinLimit(EVENT_TRANSCRIPT);
+    } catch {
+        return Infinity;
+    }
+}
+
+/** One video's row. `held.leave` frees its room in the size gate, once the row is saved. */
+async function transcribe(job, holder, held) {
     const base = { rowType: 'transcript', videoId: job.videoId, url: videoUrl(job.videoId) };
     const from = { source: job.source, sourceInput: job.sourceInput, ...(job.playlistTitle ? { playlistTitle: job.playlistTitle } : {}), scrapedAt };
     let info;
@@ -286,7 +320,9 @@ async function transcribe(job, holder) {
         }
         let segments;
         try {
-            segments = parseSrv1(await yt.captionFile(pick.track.baseUrl));
+            const xml = await yt.captionFile(pick.track.baseUrl);
+            held.leave = await gate.enter(captionUnits(xml, { srt: opt.includeSrt }));
+            segments = parseSrv1(xml);
         } catch (err) {
             summary.errors++;
             return { ...base, found: false, ...meta, reason: `The caption file couldn't be downloaded: ${err.message}. Not charged; try again later.`, availableLanguages: languages, ...from };
@@ -337,10 +373,21 @@ async function worker() {
             stop = true;
             break;
         }
+        // Never start more videos than the buyer's limit can pay for: Apify aborts a run that charges past it.
+        // A worker that finds the rest of the budget spoken for leaves; the ones still busy carry on if any is left.
+        if (budgetLeft() <= inFlight) {
+            if (!inFlight) {
+                summary.stoppedBecause = 'maximum cost per run';
+                stop = true;
+            }
+            break;
+        }
         const job = todo[next++];
+        const held = {};
+        inFlight++;
         let row;
         try {
-            row = await transcribe(job, holder);
+            row = await transcribe(job, holder, held);
         } catch (err) {
             // Last line of defence: a video that throws still becomes a free row, never a failed run.
             summary.errors++;
@@ -348,17 +395,33 @@ async function worker() {
             row = { rowType: 'transcript', videoId: job.videoId, url: videoUrl(job.videoId), found: false, reason: `This video couldn't be processed (${err.message}). Not charged; try it again later.`, source: job.source, sourceInput: job.sourceInput, scrapedAt };
         }
         summary.processed++;
-        if (row.found) {
-            const result = await pushRow(row, EVENT_TRANSCRIPT);
-            summary.transcripts++;
-            summary.words += row.wordCount;
-            delivered.push(job.videoId);
-            if (result?.eventChargeLimitReached) {
-                summary.stoppedBecause = 'maximum cost per run';
+        const result = await pushRow(row, row.found ? EVENT_TRANSCRIPT : null);
+        held.leave?.();
+        inFlight--;
+        if (result.overBudget) {
+            summary.processed--;
+            summary.stoppedBecause = 'maximum cost per run';
+            stop = true;
+            break;
+        }
+        if (!result.saved) {
+            // Not counted as delivered, so a monitor picks the video up again next time.
+            summary.notSaved++;
+            if (++saveFailures >= MAX_SAVE_FAILURES && !stop) {
+                summary.stoppedBecause = 'Apify refused to save the results';
                 stop = true;
             }
         } else {
-            await pushRow(row);
+            saveFailures = 0;
+            if (row.found) {
+                summary.transcripts++;
+                summary.words += row.wordCount;
+                delivered.push(job.videoId);
+            }
+            if (result.eventChargeLimitReached && next < todo.length) {
+                summary.stoppedBecause = 'maximum cost per run';
+                stop = true;
+            }
         }
         if (summary.processed % 50 === 0) log.info(`Progress: ${summary.processed}/${todo.length} videos, ${summary.transcripts} transcripts`);
     }
@@ -380,7 +443,7 @@ if (opt.onlyNew && seenStore && delivered.length) {
     }
 }
 
-if (summary.transcripts === 0) {
+if (summary.transcripts === 0 && !summary.notSaved) {
     // An empty dataset looks the same as a broken run, so say why nothing came back.
     const skipped = summary.skippedAsSeen ? ` ${summary.skippedAsSeen} video(s) were skipped because earlier runs returned them (list "${opt.seenListName}").` : '';
     const reason = summary.requested === 0
@@ -392,7 +455,7 @@ if (summary.transcripts === 0) {
 }
 
 try {
-    await Actor.setValue('SUMMARY', { ...summary, languages: opt.languages, onlyNew: opt.onlyNew, youtube: yt.stats, scrapedAt });
+    await Actor.setValue('SUMMARY', { ...summary, languages: opt.languages, onlyNew: opt.onlyNew, youtube: yt.stats, waitedForMemory: gate.waits, scrapedAt });
 } catch (err) {
     log.warning(`Couldn't save the run summary: ${err.message}`);
 }
@@ -401,7 +464,9 @@ await Actor.setStatusMessage(
     + `${summary.noTranscript ? `; ${summary.noTranscript} without captions` : ''}`
     + `${summary.skippedAsSeen ? `; ${summary.skippedAsSeen} skipped as already returned` : ''}`
     + `${summary.errors ? `; ${summary.errors} problem(s), see the uncharged rows` : ''}`
+    + `${summary.notSaved ? `; ${summary.notSaved} couldn't be saved (not charged)` : ''}`
     + `${summary.stoppedBecause ? `; stopped early (${summary.stoppedBecause})` : ''}.`,
     { isStatusMessageTerminal: true },
 );
-await Actor.exit();
+// A run that couldn't save anything must not look like a success.
+await Actor.exit({ exitCode: summary.notSaved && !summary.transcripts ? 1 : 0 });

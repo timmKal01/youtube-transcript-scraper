@@ -13,7 +13,7 @@
     "storages": {
         "dataset": "./dataset_schema.json"
     },
-    "defaultMemoryMbytes": 256,
+    "defaultMemoryMbytes": "(get(input, 'channels.length', 0) + get(input, 'playlists.length', 0) + get(input, 'searchQueries.length', 0)) * 21 + get(input, 'videos.length', 0) > 20 ? 512 : 256",
     "minMemoryMbytes": 128,
     "maxMemoryMbytes": 1024
 }

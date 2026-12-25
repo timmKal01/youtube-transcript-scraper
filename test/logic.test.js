@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { parseVideo, parseChannel, parsePlaylist, uploadsPlaylistId } from '../src/ids.js';
 import { parseSrv1, segmentsToText, toSrt, pickTrack, languageList, decodeEntities, describeTracks, trimOverlaps, removeSoundTags } from '../src/captions.js';
 import { playlistEntries, continuationToken, YouTube } from '../src/youtube.js';
+import { SizeGate, captionUnits, capacityFor } from '../src/sizeGate.js';
 
 test('video links in every common form', () => {
     for (const s of [
@@ -164,4 +165,46 @@ test('player: when every client fails the error is passed on, not swallowed', as
 test('caption file: an unreadable address is a plain error, not a TypeError', async () => {
     const yt = new YouTube();
     await assert.rejects(() => yt.captionFile('not a url'), /could not be read/);
+});
+test('size gate: short captions never wait, long ones take turns, a huge one goes alone', async () => {
+    const cap = capacityFor(256);
+    const gate = new SizeGate(cap);
+    const small = await Promise.all(Array.from({ length: 8 }, () => gate.enter(40_000)));
+    assert.equal(gate.waits, 0);
+    small.forEach((leave) => leave());
+    assert.equal(gate.used, 0);
+
+    const first = await gate.enter(cap * 5); // bigger than the gate: admitted, alone
+    let secondIn = false;
+    const second = gate.enter(10).then((leave) => { secondIn = true; return leave; });
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(secondIn, false);
+    first();
+    first(); // leaving twice frees the room once
+    (await second)();
+    assert.equal(gate.used, 0);
+});
+
+test('size gate: room is never exceeded and everyone gets in', async () => {
+    const gate = new SizeGate(100);
+    let inside = 0;
+    let peak = 0;
+    await Promise.all([60, 60, 30, 100, 5, 500, 40, 1].map(async (n) => {
+        const leave = await gate.enter(n);
+        inside += Math.min(n, 100);
+        peak = Math.max(peak, inside);
+        await new Promise((r) => setTimeout(r, 2));
+        inside -= Math.min(n, 100);
+        leave();
+    }));
+    assert.ok(peak <= 100);
+    assert.equal(gate.used, 0);
+});
+
+test('caption size counts 2-byte letters and the SRT copy', () => {
+    assert.equal(captionUnits('abcd'), 4);
+    assert.equal(captionUnits('abcd', { srt: true }), 6);
+    assert.equal(captionUnits('नमस्'), 8);
+    assert.equal(capacityFor(undefined), capacityFor(256));
+    assert.equal(capacityFor('512'), 2 * capacityFor(256));
 });
