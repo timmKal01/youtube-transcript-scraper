@@ -4,6 +4,7 @@ import { parseVideo, parseChannel, parsePlaylist, uploadsPlaylistId } from '../s
 import { parseSrv1, segmentsToText, toSrt, pickTrack, languageList, decodeEntities, describeTracks, trimOverlaps, removeSoundTags } from '../src/captions.js';
 import { playlistEntries, continuationToken, YouTube } from '../src/youtube.js';
 import { SizeGate, captionUnits, capacityFor } from '../src/sizeGate.js';
+import { Progress } from '../src/progress.js';
 
 test('video links in every common form', () => {
     for (const s of [
@@ -207,4 +208,57 @@ test('caption size counts 2-byte letters and the SRT copy', () => {
     assert.equal(captionUnits('नमस्'), 8);
     assert.equal(capacityFor(undefined), capacityFor(256));
     assert.equal(capacityFor('512'), 2 * capacityFor(256));
+});
+
+const good = (videoId, wordCount = 10) => ({ rowType: 'transcript', videoId, found: true, wordCount });
+const pages = (rows, calls = []) => async (offset, limit) => { calls.push([offset, limit]); return rows.slice(offset, offset + limit); };
+
+test('progress: a new run has nothing done and reads its rows once', async () => {
+    const calls = [];
+    const p = await Progress.load(null, pages([], calls));
+    assert.equal(p.restarted, false);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(p.totals(), { processed: 0, transcripts: 0, noTranscript: 0, errors: 0, words: 0 });
+});
+
+test('progress: saved rows alone are enough to carry on', async () => {
+    const rows = Array.from({ length: 600 }, (_, i) => good(`v${i}`));
+    rows.push({ rowType: 'transcript', videoId: 'none', found: false, reason: 'This video has no captions on YouTube.' });
+    rows.push({ rowType: 'transcript', videoId: 'bad', found: false, reason: "Couldn't read this video. Not charged; try it again later." });
+    rows.push({ rowType: 'error', source: 'video', sourceInput: 'https://vimeo.com/1' });
+    const p = await Progress.load(null, pages(rows));
+    assert.equal(p.restarted, true);
+    assert.deepEqual(p.totals(), { processed: 602, transcripts: 600, noTranscript: 1, errors: 1, words: 6000 });
+    assert.ok(p.has('v599') && p.has('none') && p.has('bad') && !p.has('v600'));
+    assert.ok(p.hasReported({ rowType: 'error', source: 'video', sourceInput: 'https://vimeo.com/1' }));
+    assert.ok(!p.hasReported({ rowType: 'error', source: 'video', sourceInput: 'https://vimeo.com/2' }));
+    assert.equal(p.delivered().length, 600);
+});
+
+test('progress: survives being saved, keeps the video list, and only reads the rows saved after it', async () => {
+    const jobs = [
+        { videoId: 'a', source: 'video', sourceInput: 'a' },
+        { videoId: 'b', source: 'playlist', sourceInput: 'PL1', playlistTitle: 'My list' },
+        { videoId: 'c', source: 'playlist', sourceInput: 'PL1', playlistTitle: 'My list' },
+    ];
+    const first = new Progress();
+    first.setPlan(jobs, { requested: 5, errors: 1, skippedAsSeen: 1, notStarted: 1 });
+    first.add(good('a', 7));
+    const state = JSON.parse(JSON.stringify(first.toState()));
+    assert.equal(state.plan.sources.length, 2);
+
+    const calls = [];
+    const p = await Progress.load(state, pages([good('a', 7), good('b', 5)], calls));
+    assert.deepEqual(calls, [[1, 250]]);
+    assert.deepEqual(p.plannedJobs(), jobs);
+    assert.deepEqual(p.delivered(), ['a', 'b']);
+    assert.equal(p.totals().words, 12);
+    assert.equal(p.plan.counts.requested, 5);
+});
+
+test('progress: the same bad link twice in a new run still gets two rows', () => {
+    const p = new Progress();
+    const row = { rowType: 'error', source: 'video', sourceInput: 'x' };
+    p.add(row);
+    assert.equal(p.hasReported(row), false);
 });

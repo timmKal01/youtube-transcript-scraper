@@ -12,6 +12,6 @@ RUN npm install --omit=dev --omit=optional \
 COPY . ./
 
 # Node runs directly, not through npm: npm stays in memory next to it and a small run needs that room.
-# The heap is capped (old space 5/8 of the run's memory, small young space). Node can't see how small the container is, so without the cap it
-# keeps garbage until Apify kills the run.
+# The heap is capped (old space 5/8 of the run's memory, small young space): caption files sit outside the heap, so the rest is for them.
+# Without the cap Node keeps garbage until Apify kills the run.
 CMD ["sh", "-c", "exec node --max-old-space-size=$(( ${ACTOR_MEMORY_MBYTES:-256} * 5 / 8 )) --max-semi-space-size=4 src/main.js"]

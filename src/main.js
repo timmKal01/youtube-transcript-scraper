@@ -3,6 +3,7 @@ import { YouTube } from './youtube.js';
 import { parseVideo, parseChannel, parsePlaylist, uploadsPlaylistId, videoUrl, CHANNEL_CONTENT_PREFIX } from './ids.js';
 import { parseSrv1, segmentsToText, toSrt, pickTrack, describeTracks, languageList, isAuto, trackName, trimOverlaps, removeSoundTags } from './captions.js';
 import { SizeGate, captionUnits, capacityFor } from './sizeGate.js';
+import { Progress, STATE_KEY, ROW_FIELDS } from './progress.js';
 
 await Actor.init();
 
@@ -20,12 +21,20 @@ const CONCURRENCY = 8;
 const DEADLINE_MARGIN_MS = 30_000;
 /** Rows in a row that couldn't be saved before the run stops: past that, Apify isn't taking results. */
 const MAX_SAVE_FAILURES = 5;
+/** From this many videos the list is saved up front; shorter runs only save it if they're moved. */
+const SAVE_PLAN_FROM = 50;
+/** When Apify announces a move (it gives about a minute): time for the videos in progress, then for rows being saved. */
+const MOVE_FINISH_MS = 15_000;
+const MOVE_SAVE_MS = 10_000;
+/** A move that hasn't happened by now isn't coming, so the run carries on where it is. */
+const MOVE_GIVE_UP_MS = 120_000;
 const DEFAULT_SEEN_LIST = 'youtube-transcript-scraper-seen';
 const SEEN_KEY = 'video-ids';
 const SEEN_LIMIT = 200_000;
 const LIST_NAME_RE = /^[a-z0-9](?:[a-z0-9-]{1,61})[a-z0-9]$/;
 
 const scrapedAt = new Date().toISOString();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const asList = (v) => (Array.isArray(v) ? v : v == null || v === '' ? [] : [v])
     .map((x) => (typeof x === 'object' && x !== null ? x.url ?? x.value ?? '' : x))
@@ -92,6 +101,52 @@ if (opt.error) {
     await Actor.exit();
 }
 
+// What this run delivered before a restart: empty on a new run.
+let progress = new Progress();
+try {
+    const dataset = await Actor.openDataset();
+    progress = await Progress.load(
+        await Actor.getValue(STATE_KEY),
+        async (offset, limit) => (await dataset.getData({ offset, limit, fields: ROW_FIELDS })).items,
+    );
+} catch (err) {
+    log.warning(`Couldn't check for earlier progress of this run: ${err.message}. Starting from the first video.`);
+}
+
+async function saveProgress() {
+    try {
+        await Actor.setValue(STATE_KEY, progress.toState());
+    } catch (err) {
+        log.warning(`Couldn't save this run's progress: ${err.message}. If it's moved, it reads its saved rows instead.`);
+    }
+}
+
+let inFlight = 0;
+let saving = 0;
+/** Set while Apify is moving this run: no new videos start. */
+let moving = null;
+/** Set once the progress is saved for the move: rows wait from then on, so none is saved or charged on both machines. */
+let rowsOnHold = false;
+
+async function waitUntil(done, ms) {
+    const end = Date.now() + ms;
+    while (!done() && Date.now() < end) await sleep(100);
+}
+
+async function prepareMove() {
+    log.info('Apify is moving this run to another machine. It finishes the videos in progress and carries on from there.');
+    await waitUntil(() => inFlight === 0, MOVE_FINISH_MS);
+    rowsOnHold = true;
+    await waitUntil(() => saving === 0, MOVE_SAVE_MS);
+    await saveProgress();
+    setTimeout(() => {
+        moving = null;
+        rowsOnHold = false;
+    }, MOVE_GIVE_UP_MS).unref();
+}
+// The SDK reboots the run on the new machine as soon as this is done.
+Actor.on('migrating', () => (moving ??= prepareMove()));
+
 /** The row is saved but its charge failed: saving it again would only make a duplicate. */
 const isChargeError = (err) => /charge/i.test(`${err?.clientMethod ?? ''} ${err?.path ?? ''}`);
 
@@ -99,7 +154,7 @@ const isChargeError = (err) => /charge/i.test(`${err?.clientMethod ?? ''} ${err?
  * Dataset writes never end a run: retried once, then slimmed, and a row too big for the dataset loses its bulk.
  * Returns { saved, eventChargeLimitReached, overBudget }; overBudget: not saved because the buyer's limit is used up.
  */
-async function pushRow(row, eventName = null) {
+async function writeRow(row, eventName) {
     const write = async (data) => {
         try {
             const result = await (eventName ? Actor.pushData(data, eventName) : Actor.pushData(data));
@@ -117,7 +172,7 @@ async function pushRow(row, eventName = null) {
         return await write(row);
     } catch (err) {
         log.warning(`Dataset write failed (${err.message}); retrying once.`);
-        await new Promise((r) => setTimeout(r, 1000));
+        await sleep(1000);
         try {
             return await write(row);
         } catch (err2) {
@@ -133,6 +188,20 @@ async function pushRow(row, eventName = null) {
             log.error(`Could not write a row for ${row.videoId ?? row.title ?? 'the input'}: ${err2.message}`);
             return { saved: false, eventChargeLimitReached: false };
         }
+    }
+}
+
+/** Saves a row (see writeRow) and remembers it as done. */
+async function pushRow(row, eventName = null) {
+    // Too late for a move: this stops here, and the other machine does the video again.
+    while (rowsOnHold) await sleep(250);
+    saving++;
+    try {
+        const result = await writeRow(row, eventName);
+        if (result.saved) progress.add(row);
+        return result;
+    } finally {
+        saving--;
     }
 }
 
@@ -159,88 +228,133 @@ const summary = {
 
 async function pushError(sourceType, entry, message) {
     summary.errors++;
-    await pushRow({ rowType: 'error', title: `${entry}: skipped (not charged)`, source: sourceType, sourceInput: entry, error: message, scrapedAt });
+    const row = { rowType: 'error', title: `${entry}: skipped (not charged)`, source: sourceType, sourceInput: entry, error: message, scrapedAt };
+    if (!progress.hasReported(row)) await pushRow(row);
 }
 
-// 1. Collect the videos to transcribe, in the order given, each once.
-const jobs = [];
-const queued = new Set();
-const addJob = (videoId, source, sourceInput, extra = {}) => {
-    if (queued.has(videoId)) return;
-    queued.add(videoId);
-    jobs.push({ videoId, source, sourceInput, ...extra });
-};
-const listHolder = {};
-
-for (const entry of opt.videos) {
-    const r = parseVideo(entry);
-    if (r.error) await pushError('video', entry, r.error);
-    else addJob(r.id, 'video', entry);
-}
-for (const entry of opt.channels) {
-    const spec = parseChannel(entry);
-    if (spec.error) {
-        await pushError('channel', entry, spec.error);
-        continue;
-    }
-    try {
-        const { channelId } = await yt.resolveChannel(spec, listHolder);
-        const list = await yt.playlistVideos(uploadsPlaylistId(channelId, opt.channelContent), opt.maxVideosPerChannel, listHolder);
-        if (!list.videos.length) await pushError('channel', entry, `This channel has no ${opt.channelContent === 'all' ? 'public uploads' : opt.channelContent} to list.`);
-        for (const v of list.videos) addJob(v.videoId, 'channel', entry);
-        log.info(`Channel ${entry}: ${list.videos.length} ${opt.channelContent} listed`);
-    } catch (err) {
-        await pushError('channel', entry, err.message);
-    }
-}
-for (const entry of opt.playlists) {
-    const r = parsePlaylist(entry);
-    if (r.error) {
-        await pushError('playlist', entry, r.error);
-        continue;
-    }
-    try {
-        const list = await yt.playlistVideos(r.id, opt.maxVideosPerPlaylist, listHolder);
-        for (const v of list.videos) addJob(v.videoId, 'playlist', entry, { playlistTitle: list.title });
-        log.info(`Playlist ${entry}: ${list.videos.length} videos listed`);
-    } catch (err) {
-        await pushError('playlist', entry, err.message);
-    }
-}
-for (const entry of opt.searchQueries) {
-    try {
-        const list = await yt.searchVideos(entry, opt.maxVideosPerSearch, listHolder);
-        if (!list.videos.length) await pushError('search', entry, 'YouTube found no videos for this search.');
-        for (const v of list.videos) addJob(v.videoId, 'search', entry);
-        log.info(`Search "${entry}": ${list.videos.length} videos listed`);
-    } catch (err) {
-        await pushError('search', entry, err.message);
-    }
-}
-listHolder.session?.close();
-summary.requested = jobs.length;
-
-// 2. Skip videos earlier runs already returned (monitor mode), then apply the per-run cap.
+// 1. Videos earlier runs already returned (monitor mode).
 let seenStore = null;
 let seen = new Set();
-let todo = jobs;
 if (opt.onlyNew) {
     try {
         seenStore = await Actor.openKeyValueStore(opt.seenListName);
         seen = new Set((await seenStore.getValue(SEEN_KEY)) ?? []);
-        todo = jobs.filter((j) => !seen.has(j.videoId));
-        summary.skippedAsSeen = jobs.length - todo.length;
-        log.info(`Only new videos: ${seen.size} remembered in "${opt.seenListName}", ${summary.skippedAsSeen} skipped.`);
     } catch (err) {
         // Without the list nothing can be skipped, so every video is transcribed and charged as usual.
         log.warning(`Couldn't read the "already returned" list "${opt.seenListName}": ${err.message}. Transcribing every video this run.`);
         seenStore = null;
     }
 }
-if (todo.length > opt.maxVideos) {
-    log.info(`${todo.length} videos found; this run transcribes the first ${opt.maxVideos} (maxVideos).`);
-    summary.notStarted += todo.length - opt.maxVideos;
-    todo = todo.slice(0, opt.maxVideos);
+
+/** Remembers the videos this run delivered, so the next "only new" run skips them. */
+async function saveSeen() {
+    const delivered = seenStore ? progress.delivered() : [];
+    if (!delivered.length) return;
+    try {
+        // Newest last, so the oldest IDs drop off first once the list is full.
+        await seenStore.setValue(SEEN_KEY, [...new Set([...seen, ...delivered])].slice(-SEEN_LIMIT));
+    } catch (err) {
+        // The transcripts are already delivered; a store write that fails must not fail the run.
+        log.warning(`Couldn't save the "already returned" list "${opt.seenListName}": ${err.message}. The next run will return these videos again.`);
+    }
+}
+// Stopped by the buyer: the SDK ends the run once this is done.
+Actor.on('aborting', async () => {
+    rowsOnHold = true;
+    await waitUntil(() => saving === 0, MOVE_SAVE_MS);
+    await saveSeen();
+});
+
+/** The videos to transcribe, in the order given, each once, without the ones already returned, up to maxVideos. */
+async function collectVideos() {
+    const jobs = [];
+    const queued = new Set();
+    const addJob = (videoId, source, sourceInput, extra = {}) => {
+        if (queued.has(videoId)) return;
+        queued.add(videoId);
+        jobs.push({ videoId, source, sourceInput, ...extra });
+    };
+    const listHolder = {};
+
+    for (const entry of opt.videos) {
+        const r = parseVideo(entry);
+        if (r.error) await pushError('video', entry, r.error);
+        else addJob(r.id, 'video', entry);
+    }
+    for (const entry of opt.channels) {
+        const spec = parseChannel(entry);
+        if (spec.error) {
+            await pushError('channel', entry, spec.error);
+            continue;
+        }
+        try {
+            const { channelId } = await yt.resolveChannel(spec, listHolder);
+            const list = await yt.playlistVideos(uploadsPlaylistId(channelId, opt.channelContent), opt.maxVideosPerChannel, listHolder);
+            if (!list.videos.length) await pushError('channel', entry, `This channel has no ${opt.channelContent === 'all' ? 'public uploads' : opt.channelContent} to list.`);
+            for (const v of list.videos) addJob(v.videoId, 'channel', entry);
+            log.info(`Channel ${entry}: ${list.videos.length} ${opt.channelContent} listed`);
+        } catch (err) {
+            await pushError('channel', entry, err.message);
+        }
+    }
+    for (const entry of opt.playlists) {
+        const r = parsePlaylist(entry);
+        if (r.error) {
+            await pushError('playlist', entry, r.error);
+            continue;
+        }
+        try {
+            const list = await yt.playlistVideos(r.id, opt.maxVideosPerPlaylist, listHolder);
+            for (const v of list.videos) addJob(v.videoId, 'playlist', entry, { playlistTitle: list.title });
+            log.info(`Playlist ${entry}: ${list.videos.length} videos listed`);
+        } catch (err) {
+            await pushError('playlist', entry, err.message);
+        }
+    }
+    for (const entry of opt.searchQueries) {
+        try {
+            const list = await yt.searchVideos(entry, opt.maxVideosPerSearch, listHolder);
+            if (!list.videos.length) await pushError('search', entry, 'YouTube found no videos for this search.');
+            for (const v of list.videos) addJob(v.videoId, 'search', entry);
+            log.info(`Search "${entry}": ${list.videos.length} videos listed`);
+        } catch (err) {
+            await pushError('search', entry, err.message);
+        }
+    }
+    listHolder.session?.close();
+    summary.requested = jobs.length;
+
+    let todo = jobs;
+    if (seenStore) {
+        todo = jobs.filter((j) => !seen.has(j.videoId));
+        summary.skippedAsSeen = jobs.length - todo.length;
+        log.info(`Only new videos: ${seen.size} remembered in "${opt.seenListName}", ${summary.skippedAsSeen} skipped.`);
+    }
+    if (todo.length > opt.maxVideos) {
+        log.info(`${todo.length} videos found; this run transcribes the first ${opt.maxVideos} (maxVideos).`);
+        summary.notStarted += todo.length - opt.maxVideos;
+        todo = todo.slice(0, opt.maxVideos);
+    }
+    return todo;
+}
+
+// 2. The videos this run still has to do. After a restart: the same list, without the ones already done.
+let todo;
+if (progress.plan) {
+    todo = progress.plannedJobs();
+    Object.assign(summary, progress.plan.counts);
+} else {
+    todo = await collectVideos();
+    const { requested, errors, skippedAsSeen, notStarted } = summary;
+    progress.setPlan(todo, { requested, errors, skippedAsSeen, notStarted });
+}
+const before = progress.totals();
+const left = todo.filter((j) => !progress.has(j.videoId)).slice(0, Math.max(0, opt.maxVideos - before.processed));
+if (progress.restarted) {
+    for (const [name, n] of Object.entries(before)) summary[name] += n;
+    log.info(`Carrying on after a restart: ${before.processed} video(s) already done, ${left.length} to go.`);
+} else if (left.length >= SAVE_PLAN_FROM) {
+    await saveProgress();
 }
 
 /** Plain-language reason when YouTube won't give a video's captions. */
@@ -274,17 +388,21 @@ function details(d) {
 
 // 3. Transcribe, CONCURRENCY at a time, each worker on its own residential IP.
 const timeoutAt = Actor.getEnv().timeoutAt;
-const delivered = [];
 const gate = new SizeGate(capacityFor(process.env.ACTOR_MEMORY_MBYTES));
 let next = 0;
 let stop = false;
 let saveFailures = 0;
-let inFlight = 0;
+
+/**
+ * After a restart Apify hands the run the charge counts from when it first started, so the library would allow the whole
+ * maximum cost again. These are the transcripts already delivered that it doesn't know about.
+ */
+const uncounted = Math.max(0, before.transcripts - Actor.getChargingManager().getChargedEventCount(EVENT_TRANSCRIPT));
 
 /** Transcripts the buyer's maximum cost per run still pays for. */
 function budgetLeft() {
     try {
-        return Actor.getChargingManager().calculateMaxEventChargeCountWithinLimit(EVENT_TRANSCRIPT);
+        return Actor.getChargingManager().calculateMaxEventChargeCountWithinLimit(EVENT_TRANSCRIPT) - uncounted;
     } catch {
         return Infinity;
     }
@@ -367,7 +485,11 @@ async function transcribe(job, holder, held) {
 
 async function worker() {
     const holder = {};
-    while (!stop && next < todo.length) {
+    while (!stop && next < left.length) {
+        if (moving) {
+            await sleep(250);
+            continue;
+        }
         if (timeoutAt && Date.now() > new Date(timeoutAt).getTime() - DEADLINE_MARGIN_MS) {
             summary.stoppedBecause = 'time limit';
             stop = true;
@@ -382,7 +504,7 @@ async function worker() {
             }
             break;
         }
-        const job = todo[next++];
+        const job = left[next++];
         const held = {};
         inFlight++;
         let row;
@@ -416,9 +538,8 @@ async function worker() {
             if (row.found) {
                 summary.transcripts++;
                 summary.words += row.wordCount;
-                delivered.push(job.videoId);
             }
-            if (result.eventChargeLimitReached && next < todo.length) {
+            if (result.eventChargeLimitReached && next < left.length) {
                 summary.stoppedBecause = 'maximum cost per run';
                 stop = true;
             }
@@ -428,20 +549,12 @@ async function worker() {
     holder.session?.close();
 }
 
-log.info(`Transcribing ${todo.length} video(s)`, { languages: opt.languages, onlyNew: opt.onlyNew });
-await Promise.all(Array.from({ length: Math.min(CONCURRENCY, todo.length) }, worker));
-summary.notStarted += todo.length - summary.processed;
+log.info(`Transcribing ${left.length} video(s)`, { languages: opt.languages, onlyNew: opt.onlyNew });
+await Promise.all(Array.from({ length: Math.min(CONCURRENCY, left.length) }, worker));
+summary.notStarted += left.length - (summary.processed - before.processed);
 if (summary.stoppedBecause) log.warning(`Stopped early (${summary.stoppedBecause}); ${summary.notStarted} video(s) not started.`);
 
-if (opt.onlyNew && seenStore && delivered.length) {
-    // Newest last, so the oldest IDs drop off first once the list is full.
-    try {
-        await seenStore.setValue(SEEN_KEY, [...seen, ...delivered].slice(-SEEN_LIMIT));
-    } catch (err) {
-        // The transcripts are already delivered; a store write that fails must not fail the run.
-        log.warning(`Couldn't save the "already returned" list "${opt.seenListName}": ${err.message}. The next run will return these videos again.`);
-    }
-}
+await saveSeen();
 
 if (summary.transcripts === 0 && !summary.notSaved) {
     // An empty dataset looks the same as a broken run, so say why nothing came back.
@@ -451,7 +564,8 @@ if (summary.transcripts === 0 && !summary.notSaved) {
         : !todo.length
             ? `Nothing new:${skipped}`
             : `None of the ${summary.processed} video(s) checked had a transcript that could be returned; each has a row saying why.${skipped}`;
-    await pushRow({ rowType: 'note', title: 'No transcripts in this run (not charged)', note: reason, scrapedAt });
+    const note = { rowType: 'note', title: 'No transcripts in this run (not charged)', note: reason, scrapedAt };
+    if (!progress.hasReported(note)) await pushRow(note);
 }
 
 try {

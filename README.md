@@ -135,6 +135,7 @@ Pay per result, no subscription:
 - **YouTube's machine translation isn't offered:** YouTube refuses translated captions to apps like this one (checked November 2026). You get any language the video has captions in.
 - **Upload dates aren't included yet:** YouTube's app answer used here doesn't carry them.
 - **Speed:** 8 videos at a time; in testing, 23 videos plus a channel, a playlist and a search took about 30 seconds. A run stops starting new videos 30 seconds before its time limit, so it ends cleanly.
+- **Long runs carry on:** Apify sometimes moves a long run to another machine. The run picks up where it was, and no video is listed or charged twice.
 
 ## Feedback
 
