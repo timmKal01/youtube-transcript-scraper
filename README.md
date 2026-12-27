@@ -1,6 +1,6 @@
 # YouTube Transcript & Subtitles Scraper | $0.65 per 1,000
 
-Get the transcript of any YouTube video, Short, whole channel, playlist or search, as clean text with timestamps, for **$0.65 per 1,000 transcripts**. Each row also carries the video's title, channel, views, length, keywords and description at no extra cost.
+Turn YouTube to text in bulk for **$0.65 per 1,000 transcripts**. Paste video links, Shorts, playlists, searches or a whole channel, and get every YouTube video transcript as clean text with timestamps, or as an SRT subtitle file. Each row also carries the video's title, channel, views, length, keywords and description at no extra cost.
 
 Built for feeding transcripts to AI tools (summaries, RAG, chatbots), repurposing videos into posts and articles, research across many videos, and keeping up with channels.
 
@@ -128,6 +128,49 @@ Pay per result, no subscription:
 
 1,000 transcripts in one run cost $0.6501. Apify's free plan includes $5 of usage a month, which covers about 7,500 transcripts. You can also set a maximum cost per run in the run options.
 
+## Common questions
+
+### How do I get the transcripts of a whole YouTube channel?
+
+Put the channel in `channels` and set how many videos you want, newest first. A run stops at 1,000 videos unless you raise `maxVideos`, so for a bigger channel raise both:
+
+```json
+{
+    "channels": ["@TED"],
+    "maxVideosPerChannel": 2000,
+    "maxVideos": 2000
+}
+```
+
+### Can I use it as a YouTube transcript API?
+
+Yes. You need your Apify token, but no YouTube API key. This call waits for the run and returns the rows:
+
+```bash
+curl -X POST "https://api.apify.com/v2/acts/m_ctim~youtube-transcript-scraper/run-sync-get-dataset-items" \
+  -H "Authorization: Bearer $APIFY_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"videos": ["https://www.youtube.com/watch?v=UF8uR6Z6KLc"]}'
+```
+
+It waits for up to 5 minutes. For bigger jobs, start a run and read its dataset when it finishes. The API tab has ready code for Python and JavaScript.
+
+### Why not use the free youtube-transcript-api library for Python?
+
+It's a good choice from your own computer. On cloud servers YouTube often blocks it, and the usual fix is paying for proxies. Here the proxies are included in the price.
+
+### Can Claude, ChatGPT or Cursor use it?
+
+Yes, through Apify's MCP server. Add this address to your AI tool: `https://mcp.apify.com?tools=m_ctim/youtube-transcript-scraper`
+
+### How do I download YouTube subtitles as SRT?
+
+Turn on `includeSrt`. Each row's `srt` field is the whole subtitle file, ready to save with an `.srt` ending.
+
+### How do I get the text without timestamps?
+
+The `text` field never has any. Turn off `includeTimestamps` if you don't want the `segments` list either.
+
 ## Good to know
 
 - **The transcript is YouTube's captions:** the uploader's own or YouTube's automatic ones. A video with no captions at all has no transcript here (no speech-to-text yet).
@@ -136,6 +179,11 @@ Pay per result, no subscription:
 - **Upload dates aren't included yet:** YouTube's app answer used here doesn't carry them.
 - **Speed:** 8 videos at a time; in testing, 23 videos plus a channel, a playlist and a search took about 30 seconds. A run stops starting new videos 30 seconds before its time limit, so it ends cleanly.
 - **Long runs carry on:** Apify sometimes moves a long run to another machine. The run picks up where it was, and no video is listed or charged twice.
+
+## Related
+
+- [Instagram Reels Transcript Scraper](https://apify.com/m_ctim/instagram-reels-transcript-scraper): Instagram Reels to text, even without captions, with an AI summary, key points and topics.
+- [TikTok Transcript & Captions Scraper](https://apify.com/m_ctim/tiktok-transcript-scraper): TikTok videos to text, with timestamps, SRT and the video's stats.
 
 ## Feedback
 
