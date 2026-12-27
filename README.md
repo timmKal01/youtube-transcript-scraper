@@ -182,6 +182,7 @@ The `text` field never has any. Turn off `includeTimestamps` if you don't want t
 
 ## Related
 
+- [YouTube Channel & Shorts Scraper](https://apify.com/m_ctim/youtube-channel-shorts-scraper): every video and Short of a channel with exact views, likes and dates, and which ones broke out. Then transcribe the best ones here.
 - [Instagram Reels Transcript Scraper](https://apify.com/m_ctim/instagram-reels-transcript-scraper): Instagram Reels to text, even without captions, with an AI summary, key points and topics.
 - [TikTok Transcript & Captions Scraper](https://apify.com/m_ctim/tiktok-transcript-scraper): TikTok videos to text, with timestamps, SRT and the video's stats.
 
