@@ -1,7 +1,7 @@
 // YouTube's own app API (innertube) for video details, caption lists, playlists, channels and search.
 //
-// Cost design (see PRICING.md): only the small video-details call goes through residential proxies, with a field mask
-// so YouTube sends about 3 KB instead of 50-100 KB. Caption files aren't tied to an IP, so they're fetched without a
+// Cost design (see PRICING.md): video details and lists go through residential proxies, each with a field mask, so
+// YouTube sends a few KB instead of 50-100 KB. Caption files aren't tied to an IP, so they're fetched without a
 // proxy (Apify datacenter proxy as the fallback). A "Sign in to confirm you're not a bot" answer retires that IP
 // and the call is retried on a new one. No login, no cookies, no CAPTCHA solving.
 
@@ -32,6 +32,54 @@ const CLIENTS = {
 };
 
 const PLAYER_FIELDS = 'playabilityStatus.status,playabilityStatus.reason,videoDetails,captions';
+// Field masks for lists: video IDs and the "load more" token, in the layouts playlistEntries() and continuationToken() read.
+// YouTube refuses the whole request if one of these paths can't exist, so only add paths it has accepted.
+const under = (path, fields) => fields.map((f) => `${path}.${f}`);
+const MORE_TOKEN = 'continuationItemRenderer.continuationEndpoint';
+const PLAYLIST_ITEMS = [
+    'lockupViewModel.contentId',
+    'lockupViewModel.contentType',
+    'playlistVideoRenderer.videoId',
+    'playlistVideoRenderer.isPlayable',
+    'shortsLockupViewModel.entityId',
+    'shortsLockupViewModel.onTap.innertubeCommand.reelWatchEndpoint.videoId',
+    'continuationItemViewModel',
+    MORE_TOKEN,
+];
+const PLAYLIST_SECTIONS = 'contents.twoColumnBrowseResultsRenderer.tabs.tabRenderer.content.sectionListRenderer.contents';
+const SEARCH_SECTIONS = 'contents.twoColumnSearchResultsRenderer.primaryContents.sectionListRenderer.contents';
+const FIELDS = {
+    playlist: [
+        ...under(`${PLAYLIST_SECTIONS}.itemSectionRenderer.contents`, PLAYLIST_ITEMS),
+        ...under(`${PLAYLIST_SECTIONS}.itemSectionRenderer.contents.playlistVideoListRenderer.contents`, ['playlistVideoRenderer.videoId', 'playlistVideoRenderer.isPlayable', MORE_TOKEN]),
+        ...under(`${PLAYLIST_SECTIONS}.itemSectionRenderer.contents.richGridRenderer.contents`, [
+            'richItemRenderer.content.shortsLockupViewModel.entityId',
+            'richItemRenderer.content.shortsLockupViewModel.onTap.innertubeCommand.reelWatchEndpoint.videoId',
+            MORE_TOKEN,
+        ]),
+        `${PLAYLIST_SECTIONS}.${MORE_TOKEN}`,
+        'header.playlistHeaderRenderer.title',
+        'header.pageHeaderRenderer.content.pageHeaderViewModel.title.dynamicTextViewModel.text.content',
+        'metadata.playlistMetadataRenderer.title',
+        'alerts',
+    ].join(','),
+    playlistMore: [
+        ...under('onResponseReceivedActions.appendContinuationItemsAction.continuationItems', PLAYLIST_ITEMS),
+        ...under('onResponseReceivedEndpoints.appendContinuationItemsAction.continuationItems', PLAYLIST_ITEMS),
+    ].join(','),
+    search: under(SEARCH_SECTIONS, [
+        'itemSectionRenderer.contents.videoRenderer.videoId',
+        'itemSectionRenderer.contents.shelfRenderer.content.verticalListRenderer.items.videoRenderer.videoId',
+        MORE_TOKEN,
+    ]).join(','),
+    searchMore: under('onResponseReceivedCommands.appendContinuationItemsAction.continuationItems', [
+        'itemSectionRenderer.contents.videoRenderer.videoId',
+        'itemSectionRenderer.contents.shelfRenderer.content.verticalListRenderer.items.videoRenderer.videoId',
+        MORE_TOKEN,
+    ]).join(','),
+};
+/** How many videos YouTube puts on a full page (searches: about 20, with some other results between them). */
+const FULL_PAGE = { playlist: 100, search: 15 };
 /** Search filter "Type: Video" (YouTube's own encoded value). */
 const SEARCH_VIDEOS_ONLY = 'EgIQAQ==';
 
@@ -67,7 +115,7 @@ export class YouTube {
     constructor({ residential = null, datacenter = null } = {}) {
         this.residential = residential;
         this.datacenter = datacenter;
-        this.stats = { apiCalls: 0, botChecks: 0, newSessions: 0, captionFiles: 0, captionFallbacks: 0 };
+        this.stats = { apiCalls: 0, botChecks: 0, newSessions: 0, captionFiles: 0, captionFallbacks: 0, fullLists: 0 };
         this.dcAgent = null;
     }
 
@@ -220,11 +268,29 @@ export class YouTube {
         throw lastError;
     }
 
+    /**
+     * One page of a list, asking only for the fields used here. YouTube may move things, so the whole answer is fetched
+     * instead when the short one is refused, has no videos, or is a full page without the "load more" token still needed.
+     * @param {{ fields: string, entries: (json: object) => object[], fullPage: number, wanted: number }} list
+     */
+    async listPage(endpoint, body, { fields, entries, fullPage, wanted }, holder) {
+        try {
+            const json = await this.api(endpoint, body, { client: 'WEB', fields, holder });
+            const found = entries(json).length;
+            const endsHere = found ? found >= wanted || found < fullPage || continuationToken(json) : findFirst(json, 'alertRenderer');
+            if (endsHere) return json;
+        } catch (err) {
+            if (!err.permanent) throw err;
+        }
+        this.stats.fullLists++;
+        return this.api(endpoint, body, { client: 'WEB', holder });
+    }
+
     /** @handle or /c/ /user/ link → channel ID (UC…). */
     async resolveChannel(spec, holder = {}) {
         if (spec.channelId) return { channelId: spec.channelId, title: null };
         const url = spec.handle ? `https://www.youtube.com/${spec.handle}` : spec.url;
-        const json = await this.api('navigation/resolve_url', { url }, { client: 'WEB', holder });
+        const json = await this.api('navigation/resolve_url', { url }, { client: 'WEB', fields: 'endpoint.browseEndpoint.browseId', holder });
         const browseId = json.endpoint?.browseEndpoint?.browseId;
         if (!browseId?.startsWith('UC')) {
             const err = new Error(`No channel found at ${url}`);
@@ -241,7 +307,9 @@ export class YouTube {
     async playlistVideos(playlistId, max, holder = {}) {
         const videos = [];
         const seen = new Set();
-        let json = await this.api('browse', { browseId: `VL${playlistId}` }, { client: 'WEB', holder });
+        // YouTube lists only the newest 100 Shorts of a channel, so a full page without a token is normal there.
+        const list = { entries: playlistEntries, fullPage: playlistId.startsWith('UUSH') ? Infinity : FULL_PAGE.playlist };
+        let json = await this.listPage('browse', { browseId: `VL${playlistId}` }, { ...list, fields: FIELDS.playlist, wanted: max }, holder);
         const alert = findFirst(json, 'alertRenderer');
         const title = findFirst(json, 'playlistHeaderRenderer')?.title?.simpleText
             ?? findFirst(json, 'pageHeaderViewModel')?.title?.dynamicTextViewModel?.text?.content
@@ -255,7 +323,7 @@ export class YouTube {
             }
             const token = continuationToken(json);
             if (!token || videos.length >= max) break;
-            json = await this.api('browse', { continuation: token }, { client: 'WEB', holder });
+            json = await this.listPage('browse', { continuation: token }, { ...list, fields: FIELDS.playlistMore, wanted: max - videos.length }, holder);
         }
         if (!videos.length && alert) {
             const err = new Error(textOf(alert.text) || 'YouTube says this playlist does not exist');
@@ -269,7 +337,8 @@ export class YouTube {
     async searchVideos(query, max, holder = {}) {
         const videos = [];
         const seen = new Set();
-        let json = await this.api('search', { query, params: SEARCH_VIDEOS_ONLY }, { client: 'WEB', holder });
+        const list = { entries: (answer) => collect(answer, 'videoRenderer'), fullPage: FULL_PAGE.search };
+        let json = await this.listPage('search', { query, params: SEARCH_VIDEOS_ONLY }, { ...list, fields: FIELDS.search, wanted: max }, holder);
         for (let page = 0; page < 20 && videos.length < max; page++) {
             for (const r of collect(json, 'videoRenderer')) {
                 if (!r.videoId || seen.has(r.videoId)) continue;
@@ -279,7 +348,7 @@ export class YouTube {
             }
             const token = continuationToken(json);
             if (!token || videos.length >= max) break;
-            json = await this.api('search', { continuation: token }, { client: 'WEB', holder });
+            json = await this.listPage('search', { continuation: token }, { ...list, fields: FIELDS.searchMore, wanted: max - videos.length }, holder);
         }
         return { videos };
     }

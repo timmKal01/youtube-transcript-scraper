@@ -18,6 +18,8 @@ const LIMITS = {
     maxVideos: [1000, 20000],
 };
 const CONCURRENCY = 8;
+/** Opening a proxy connection costs about as much as reading three videos, so small runs open fewer than CONCURRENCY. */
+const VIDEOS_PER_CONNECTION = 3;
 const DEADLINE_MARGIN_MS = 30_000;
 /** Rows in a row that couldn't be saved before the run stops: past that, Apify isn't taking results. */
 const MAX_SAVE_FAILURES = 5;
@@ -265,6 +267,9 @@ Actor.on('aborting', async () => {
     await saveSeen();
 });
 
+/** The connection the lists are read over; the first worker carries on with it. */
+const listHolder = {};
+
 /** The videos to transcribe, in the order given, each once, without the ones already returned, up to maxVideos. */
 async function collectVideos() {
     const jobs = [];
@@ -274,7 +279,6 @@ async function collectVideos() {
         queued.add(videoId);
         jobs.push({ videoId, source, sourceInput, ...extra });
     };
-    const listHolder = {};
 
     for (const entry of opt.videos) {
         const r = parseVideo(entry);
@@ -321,7 +325,6 @@ async function collectVideos() {
             await pushError('search', entry, err.message);
         }
     }
-    listHolder.session?.close();
     summary.requested = jobs.length;
 
     let todo = jobs;
@@ -386,7 +389,7 @@ function details(d) {
     };
 }
 
-// 3. Transcribe, CONCURRENCY at a time, each worker on its own residential IP.
+// 3. Transcribe, up to CONCURRENCY at a time, each worker on its own residential IP.
 const timeoutAt = Actor.getEnv().timeoutAt;
 const gate = new SizeGate(capacityFor(process.env.ACTOR_MEMORY_MBYTES));
 let next = 0;
@@ -483,8 +486,7 @@ async function transcribe(job, holder, held) {
     }
 }
 
-async function worker() {
-    const holder = {};
+async function worker(holder) {
     while (!stop && next < left.length) {
         if (moving) {
             await sleep(250);
@@ -550,7 +552,9 @@ async function worker() {
 }
 
 log.info(`Transcribing ${left.length} video(s)`, { languages: opt.languages, onlyNew: opt.onlyNew });
-await Promise.all(Array.from({ length: Math.min(CONCURRENCY, left.length) }, worker));
+const workers = Math.min(CONCURRENCY, Math.ceil(left.length / VIDEOS_PER_CONNECTION));
+await Promise.all(Array.from({ length: workers }, (_, i) => worker(i ? {} : listHolder)));
+listHolder.session?.close();
 summary.notStarted += left.length - (summary.processed - before.processed);
 if (summary.stoppedBecause) log.warning(`Stopped early (${summary.stoppedBecause}); ${summary.notStarted} video(s) not started.`);
 

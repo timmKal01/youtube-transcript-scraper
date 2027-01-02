@@ -26,3 +26,9 @@ Do not add Apify's synthetic `apify-default-dataset-item` event: it would charge
 ## Market at launch (Store, 2026-11-15)
 
 johnvc/YoutubeTranscripts 6,862 users a month at $0.00275 a video plus $0.003 for metadata; codepoetry $0.001; dami_studio $0.0004. supreme_coder ("$0.7 per 1k") 1,695 users. At $0.65 per 1,000 this is about a quarter of the leader's price, with video details included.
+
+## Lists and small runs (measured 2027-01-02)
+
+- Channel, playlist and search lists use a field mask too: a channel check is 14 KB instead of 63 KB, 250 videos 23 KB instead of 165 KB.
+- Opening a proxy connection costs about 10 KB, so a run opens one per 3 videos (at most 8) and carries on with the one the lists were read over.
+- An `onlyNew` check that finds nothing costs about $0.0005 for 3 channels and earns only the start fee.

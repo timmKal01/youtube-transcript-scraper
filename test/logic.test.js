@@ -163,6 +163,55 @@ test('player: when every client fails the error is passed on, not swallowed', as
     await assert.rejects(() => yt.player('dQw4w9WgXcQ'), /boom/);
 });
 
+const listOf = (from, n, token) => ({
+    contents: [
+        ...Array.from({ length: n }, (_, i) => ({ lockupViewModel: { contentId: `v${String(from + i).padStart(10, '0')}`, contentType: 'LOCKUP_CONTENT_TYPE_VIDEO' } })),
+        ...(token ? [{ continuationItemViewModel: { continuationCommand: { token } } }] : []),
+    ],
+});
+
+test('lists: every page asks only for the fields it needs, and the whole answer stays unused', async () => {
+    const yt = new YouTube();
+    const asked = [];
+    yt.api = async (endpoint, body, { fields }) => {
+        asked.push(fields ? 'short' : 'whole');
+        return body.continuation ? listOf(100, 50, null) : listOf(0, 100, 'NEXT');
+    };
+    const { videos } = await yt.playlistVideos('PLx', 500);
+    assert.equal(videos.length, 150);
+    assert.deepEqual(asked, ['short', 'short']);
+    assert.equal(yt.stats.fullLists, 0);
+});
+
+test('lists: the whole answer is fetched when the short one is refused, empty or cut off', async () => {
+    const refused = () => { throw Object.assign(new Error('YouTube: invalid argument'), { permanent: true }); };
+    for (const short of [refused, () => ({}), () => listOf(0, 100, null)]) {
+        const yt = new YouTube();
+        yt.api = async (endpoint, body, { fields }) => {
+            if (body.continuation) return listOf(100, 20, null);
+            return fields ? short() : listOf(0, 100, 'NEXT');
+        };
+        const { videos } = await yt.playlistVideos('PLx', 500);
+        assert.equal(videos.length, 120);
+        assert.equal(yt.stats.fullLists, 1);
+    }
+});
+
+test('lists: a full page is enough when no more videos are wanted', async () => {
+    const yt = new YouTube();
+    yt.api = async () => listOf(0, 100, null);
+    assert.equal((await yt.playlistVideos('PLx', 5)).videos.length, 5);
+    assert.equal(yt.stats.fullLists, 0);
+});
+
+test('lists: a connection problem is passed on, not asked again in full', async () => {
+    const yt = new YouTube();
+    let calls = 0;
+    yt.api = async () => { calls++; throw new Error('timeout'); };
+    await assert.rejects(() => yt.playlistVideos('PLx', 5), /timeout/);
+    assert.equal(calls, 1);
+});
+
 test('caption file: an unreadable address is a plain error, not a TypeError', async () => {
     const yt = new YouTube();
     await assert.rejects(() => yt.captionFile('not a url'), /could not be read/);
